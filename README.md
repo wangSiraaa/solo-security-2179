@@ -32,6 +32,70 @@ python run.py serve --db data/demo.db --host 127.0.0.1 --port 8000
 python -m unittest discover -s tests -v
 ```
 
+## 柜台迁移：怎样让合格领券人知道去哪儿补办
+
+旧活动柜迁走后，迁移核准人员依据**领取事实、历史交割、柜台迁移许可和当前更正**四类证据，
+给“已实际领取、仍有后续服务的同一个人”认定接手的新站。该能力与制券/兑换库同库，由
+`coupon_demo/migration.py` 提供，`CouponService` 经 `MigrationMixin` 挂载。
+
+### 选定的实际受理入口：旧柜当面签认 + 离线具名信
+
+两条可选路线中，本演练把 **`offline_letter`（离线信件）做成主受理入口**：
+
+1. 迁移资格六道闸门顺序核验，任一不过即报告具体停在哪一步：
+   `claim_fact → open_service → handoff_history → migration_permit →
+   current_correction → old_cabinet_link`。
+   - 旧柜收货簿上一行不等于实际发过券；未实际领取（含被“未实际领取历史笺”取代）在首闸即停。
+   - 服务已全部兑完的人在 `open_service` 闸停止，不会因原票仍可查而重新进入办理范围。
+   - `jit`（即时联系）路线额外要求此刻能回联旧柜；离线信件路线不依赖回联。
+2. 接收同意是资格之外的**独立下一步**。具名信在旧柜当面签认（每信一次）后出具一次，
+   新站可**离线验真**：只校验本地 HMAC 信封、写明的有效期、以及是否收到正式停信通知。
+3. 信件有效到写明的时点；只有新站收到**正式停止信件通知**才提前停用。
+   事后只改变服务台的接收同意，不能让已合法出具的信件失效——只挡住新的即时通知。
+   即时联系路线没有事先取得的信件承诺（对其调用出具信件会被拒）。
+4. 通知本身**不发福利**：迁移模块从不写 `coupons/claims/redemptions`。
+   每个迁移单至多一条可查通知，重复请求返回同一条，投递回执只记一次，绝不重复送达。
+5. 收件人凭通知在新站取**一次**帮扶续办签到号；经办员必须先查原服务做到哪一步，
+   续办条件未具备时预约被收回；办结时另有一次**独立签到**（`queue_pickup` 与 `completion` 各一次）。
+6. 隐私：公开公告、对外凭条和公开状态只显示不透明人物引用与通用柜台/窗口信息，
+   不透露谁持券、参加了哪项活动、来自旧柜哪条记录。身份与投递台账只在服务台授权视图。
+
+### 三格时间线（`python run.py migration --probes`）
+
+- **第1格**：A 正式申请迁移急单、授权同格接收一封第2格仍有效的具名信并当面签认；
+  无关例行服务也要用唯一次当面签认，但按“先已受理的迁移急单优先”改期到第3格备用签认。
+- **第2格**：旧柜短时离线。A 凭离线信在新站离线验真并取签到号，续办条件未具备、预约被收回；
+  B 此时才通过自选安全渠道补齐联系方式，即时通知因 `old_cabinet_link` 闸被挡。
+- **第3格**：旧柜恢复。B 的即时通知生成并投递；A、B 条件具备后均办结（各两次独立签到）；
+  另填一张新迁移单（E）实际通知并完成引导。接收台可凭投递台账核对谁在何时取得可用路径与例行服务改期。
+
+### 两个停止探针（彼此隔离，互不掩盖）
+
+- 把上游记录换成“未实际领取的历史笺”：在 `claim_fact` 闸停止
+  （`receipt_book_line_is_not_issuance`）；全兑完者停在 `open_service`；仅收货簿一行者同样停在首闸。
+- 只改变服务台接收同意：新通知在 `contact_consent` 步停止，但已出具信件仍有效；
+  收到正式停信通知后信件才变为 `stopped`。
+
+### 迁移相关本地 API
+
+公开（无 PII）：
+
+- `GET /api/migration/public`、`GET /api/migration/notice`：公开迁移状态与适用于所有顾客的通用说明。
+- `GET /api/migration/slip?tracking_code=...`：对外凭条，只报通知/信件是否有效与通用窗口。
+- `GET /api/migration/letters/verify?tracking_code=...`：新站离线验真（不回联旧柜）。
+- `POST /api/demo/migration`：播种三格叙事；带 `{"with_probes": true}` 追加两个停止探针。
+
+服务台（授权语义，含身份与投递回执）：
+
+- `GET /api/migration/service-desk`、`GET /api/migration/ledger`。
+- 写接口：`/api/migration/persons`、`/counter-migrations`、`/services`、`/consents`、
+  `/historical-notes`、`/schedule`、`/acks`，以及
+  `/api/migration/cases/{id}/apply|evaluate|readiness|letters|jit-notification|queue|check-original|appointment|complete`、
+  `/api/migration/letters/{id}/stop`、`/api/migration/guide`、`/api/migration/slot`、
+  `/api/migration/old-cabinet/link`。
+
+网页右上角“迁移三格演练”可播种；迁移面板只渲染公开视图，服务台视图需手动展开。
+
 网页右上角可点 **“一键完整演练”**。印制结果会一次性显示几张演示暗码，用于模拟实物覆盖层；通用状态接口和页面不会返回顾客提交的暗码或暗码指纹。
 
 ## 业务结论：恢复后哪一叠能发到柜台？

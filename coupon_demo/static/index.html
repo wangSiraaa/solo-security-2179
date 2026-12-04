@@ -14,11 +14,27 @@
   </div>
   <div class="top-actions">
     <button class="primary" id="seedDemo">一键完整演练</button>
+    <button id="seedMigration">迁移三格演练</button>
     <button id="refresh">刷新状态</button>
   </div>
 </header>
 
 <main>
+  <section id="migrationPanel" class="card">
+    <h2>旧柜迁移：通知、离线信件与新站续办（公开视图，无持券人信息）</h2>
+    <div class="button-row">
+      <button data-action="migrationProbes">迁移演练 + 停止探针</button>
+      <button data-action="toggleDesk">显示/隐藏服务台（授权视图）</button>
+    </div>
+    <form id="slipForm" class="form inline-form">
+      <label>凭条/信件追踪码 <input name="tracking_code" placeholder="LTR-... 或 TRK-..." required /></label>
+      <button type="submit">离线验真（不回联旧柜）</button>
+    </form>
+    <div id="slipResult" class="result"></div>
+    <div id="migrationPublic"></div>
+    <div id="serviceDesk" class="hidden"></div>
+  </section>
+
   <section id="decision" class="card decision"></section>
   <section id="manifestPanel" class="card manifest hidden">
     <div class="card-h">

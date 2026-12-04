@@ -8,10 +8,21 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .scenario import build_full_correction_demo, incident_setup
+from .scenario import (
+    build_full_correction_demo,
+    incident_setup,
+    migration_demo,
+    migration_stop_probes,
+)
 from .service import CouponError, CouponService
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def migration_seed(service: CouponService, *, with_probes: bool = False) -> dict:
+    if with_probes:
+        return migration_stop_probes(service)
+    return migration_demo(service)
 
 
 def create_server(service: CouponService, *, host: str, port: int) -> ThreadingHTTPServer:
@@ -81,6 +92,22 @@ def create_server(service: CouponService, *, host: str, port: int) -> ThreadingH
                     self._send_json(
                         {"ok": True, "continuation": service.can_continue_segment(m.group(1), machine_id)}
                     )
+                elif path == "/api/migration/public":
+                    self._send_json({"ok": True, "migration": service.migration_public_state()})
+                elif path == "/api/migration/notice":
+                    self._send_json({"ok": True, "notice": service.public_notice()})
+                elif path == "/api/migration/slip":
+                    qs = parse_qs(parsed.query)
+                    code = qs.get("tracking_code", [""])[0]
+                    self._send_json({"ok": True, "slip": service.external_slip(code)})
+                elif path == "/api/migration/letters/verify":
+                    qs = parse_qs(parsed.query)
+                    code = qs.get("tracking_code", [""])[0]
+                    self._send_json({"ok": True, "verification": service.verify_letter(code)})
+                elif path == "/api/migration/service-desk":
+                    self._send_json({"ok": True, "service_desk": service.service_desk_view()})
+                elif path == "/api/migration/ledger":
+                    self._send_json({"ok": True, "ledger": service.delivery_ledger_view()})
                 else:
                     self.send_error(404, "not found")
             except CouponError as exc:
@@ -194,6 +221,93 @@ def create_server(service: CouponService, *, host: str, port: int) -> ThreadingH
             if m := re.fullmatch(r"/api/replacements/([^/]+)/complete", path):
                 return s.complete_replacement_order(
                     m.group(1), body["new_stack_id"], body["new_ticket_no"]
+                )
+
+            # ----- counter relocation / migration continuation -----
+            if path == "/api/demo/migration":
+                if body.get("reset", True):
+                    s.reset_data()
+                return migration_seed(s, with_probes=body.get("with_probes", False))
+            if path == "/api/migration/slot":
+                s.set_slot(int(body["slot"]))
+                return {"current_slot": s.current_slot, "now": s._now()}
+            if path == "/api/migration/old-cabinet/link":
+                s.set_old_cabinet_reachable(bool(body.get("reachable", True)))
+                return {"old_cabinet_reachable": s.old_cabinet_reachable}
+            if path == "/api/migration/persons":
+                return s.register_person(
+                    body["person_id"], body["holder_name"],
+                    **_pick(body, ["id_reference", "anchor_ticket_no"]),
+                )
+            if path == "/api/migration/counter-migrations":
+                return s.register_counter_migration(
+                    body["migration_id"], body["old_counter_id"], body["new_station_id"],
+                    **_pick(body, ["service_window", "effective_slot", "status",
+                                   "correction_ref", "note"]),
+                )
+            if path == "/api/migration/services":
+                return s.register_person_service(
+                    body["service_id"], body["person_id"], body["service_name"],
+                    **_pick(body, ["progress_step", "condition_text",
+                                   "condition_met", "state"]),
+                )
+            if m := re.fullmatch(r"/api/migration/services/([^/]+)/condition", path):
+                return s.mark_service_condition_met(
+                    m.group(1), **_pick(body, ["met", "progress_step"])
+                )
+            if path == "/api/migration/consents":
+                return s.record_contact_consent(
+                    body["person_id"], body["channel"],
+                    **_pick(body, ["destination", "allowed"]),
+                )
+            if path == "/api/migration/historical-notes":
+                return s.add_historical_note(
+                    body["ref_type"], body["ref_id"],
+                    kind=body["kind"],
+                    actually_claimed=bool(body["actually_claimed"]),
+                    **_pick(body, ["supersedes", "content"]),
+                )
+            if m := re.fullmatch(r"/api/migration/cases/([^/]+)/apply", path):
+                return s.apply_migration_case(
+                    body["person_id"], body["migration_id"], body["route"],
+                    **_pick(body, ["urgency"]),
+                )
+            if m := re.fullmatch(r"/api/migration/cases/([^/]+)/evaluate", path):
+                return s.evaluate_migration(
+                    body["person_id"], body["migration_id"], body["route"]
+                )
+            if m := re.fullmatch(r"/api/migration/cases/([^/]+)/accept", path):
+                return s.record_arrangement_accepted(m.group(1))
+            if m := re.fullmatch(r"/api/migration/cases/([^/]+)/readiness", path):
+                return s.notification_readiness(m.group(1))
+            if m := re.fullmatch(r"/api/migration/cases/([^/]+)/letters", path):
+                return s.issue_offline_letter(m.group(1), valid_until=body["valid_until"])
+            if m := re.fullmatch(r"/api/migration/cases/([^/]+)/jit-notification", path):
+                return s.generate_jit_notification(m.group(1))
+            if m := re.fullmatch(r"/api/migration/cases/([^/]+)/queue", path):
+                return s.take_queue_ticket(m.group(1))
+            if m := re.fullmatch(r"/api/migration/cases/([^/]+)/check-original", path):
+                return s.check_original_service(m.group(1))
+            if m := re.fullmatch(r"/api/migration/cases/([^/]+)/appointment", path):
+                return s.hand_back_appointment(m.group(1))
+            if m := re.fullmatch(r"/api/migration/cases/([^/]+)/complete", path):
+                return s.complete_continuation(m.group(1))
+            if path == "/api/migration/guide":
+                return s.accept_and_guide(
+                    body["person_id"], body["migration_id"], body["route"],
+                    **_pick(body, ["valid_until"]),
+                )
+            if m := re.fullmatch(r"/api/migration/letters/([^/]+)/stop", path):
+                return s.stop_letter(m.group(1), reference=body.get("reference", ""))
+            if path == "/api/migration/schedule":
+                return s.schedule_intake_slot(
+                    body["ref_type"], body["ref_id"], int(body["requested_slot"]),
+                    int(body.get("priority", 100)), **_pick(body, ["title"]),
+                )
+            if path == "/api/migration/acks":
+                return s.record_in_person_ack(
+                    body["ref_type"], body["ref_id"], body["purpose"],
+                    **_pick(body, ["person_id"]),
                 )
 
             raise CouponError(f"unknown API route: {path}")

@@ -65,7 +65,12 @@ def _loads(value: str | None, default: Any) -> Any:
         return default
 
 
-class CouponService:
+# Imported here (not at module top) to avoid a circular import: migration.py
+# reuses the error classes and helpers defined above.
+from .migration import MigrationMixin  # noqa: E402
+
+
+class CouponService(MigrationMixin):
     def __init__(
         self,
         db_path: str = ":memory:",
@@ -76,6 +81,17 @@ class CouponService:
         self.store = store or Store(db_path)
         self.adapter = adapter or LocalSealedSourceAdapter()
         self.lock = threading.RLock()
+        # Controllable clock for the relocation narrative's discrete 格 (slots).
+        self.current_slot: int | None = None
+        self.slot_times: dict[int, str] = {
+            1: "2026-12-01T09:00:00+00:00",
+            2: "2026-12-02T09:00:00+00:00",
+            3: "2026-12-03T09:00:00+00:00",
+            4: "2026-12-04T09:00:00+00:00",
+        }
+        # The JIT route depends on actually reaching the old cabinet; the
+        # offline-letter route deliberately does not.
+        self.old_cabinet_reachable = True
 
     def close(self) -> None:
         self.store.close()
@@ -83,6 +99,19 @@ class CouponService:
     @property
     def conn(self) -> sqlite3.Connection:
         return self.store.conn
+
+    def set_slot(self, slot: int) -> None:
+        if slot not in self.slot_times:
+            raise ValidationError(f"unknown narrative slot: {slot}")
+        self.current_slot = slot
+
+    def set_old_cabinet_reachable(self, reachable: bool) -> None:
+        self.old_cabinet_reachable = bool(reachable)
+
+    def _now(self) -> str:
+        if self.current_slot is not None:
+            return self.slot_times[self.current_slot]
+        return now_iso()
 
     # ---------- generic helpers ----------
 
@@ -149,6 +178,21 @@ class CouponService:
         with self.lock:
             tables = [
                 "audit_events",
+                "historical_notes",
+                "schedule_entries",
+                "appointments",
+                "signins",
+                "queue_tickets",
+                "delivery_ledger",
+                "migration_notifications",
+                "stop_notices",
+                "offline_letters",
+                "acknowledgments",
+                "contact_consents",
+                "migration_cases",
+                "person_services",
+                "counter_migrations",
+                "migration_persons",
                 "replacement_orders",
                 "corrections",
                 "redemptions",
@@ -169,6 +213,8 @@ class CouponService:
                 self.conn.execute(
                     "DELETE FROM sqlite_sequence WHERE name='audit_events'"
                 )
+            self.current_slot = None
+            self.old_cabinet_reachable = True
 
     # ---------- material registration ----------
 
@@ -1841,4 +1887,5 @@ class CouponService:
             "corrections": corrections,
             "replacement_orders": replacement_orders,
             "audit_events": audit,
+            "migration": self.migration_public_state(),
         }

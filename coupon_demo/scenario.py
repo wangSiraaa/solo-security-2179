@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from .service import CouponService
+from .service import CouponError, CouponService
+
+SLOT_VALID_UNTIL = "2026-12-03T09:00:00+00:00"
 
 
 def happy_path(service: CouponService) -> dict[str, Any]:
@@ -209,3 +211,335 @@ def build_full_correction_demo(service: CouponService) -> dict[str, Any]:
             "n1_redemption": n1_redemption,
         },
     }
+
+
+# --------------------------------------------------------------------------
+# Counter relocation narrative: migration notices, offline letters and the
+# new-station continuation intake across three discrete slots (格).
+# --------------------------------------------------------------------------
+
+
+def migration_demo(service: CouponService) -> dict[str, Any]:
+    """Build and run the full relocation narrative; returns a traceable report."""
+    service.set_slot(1)
+
+    # Clean, provenance-valid coupon base for the relocation exercise.
+    service.register_material(
+        lot_id="LOT-MIG", quantity=30, note="旧厂馆本地公益券材料"
+    )
+    source = service.install_independent_source(
+        "printer-mig", source_id="SRC-MIG", seed="migration-independent-seed"
+    )
+    printed = service.print_packet(
+        stack_id="STACK-MIG",
+        source_id=source["source_id"],
+        material_lot_id="LOT-MIG",
+        count=5,
+        ticket_nos=["MIG-A", "MIG-B", "MIG-R", "MIG-E", "MIG-X"],
+        title="旧厂馆公益券叠",
+        purpose="relief_activity",
+        seal_id="SEAL-MIG",
+    )
+    service.deliver_to_counter(
+        "STACK-MIG",
+        counter_id="COUNTER-OLD",
+        signed_by="旧柜签收员",
+        receipt_id="RCPT-MIG",
+    )
+    for ticket, name in (
+        ("MIG-A", "安同格"),
+        ("MIG-B", "白安全"),
+        ("MIG-R", "任兑完"),
+        ("MIG-E", "鄂引导"),
+    ):
+        service.claim_coupon(ticket, holder_name=name, counter_id="COUNTER-OLD")
+    # MIG-X stays at_counter: only a receipt-book line, never actually issued.
+
+    migration = service.register_counter_migration(
+        "MIG-OLD-TO-NEW",
+        "COUNTER-OLD",
+        "STATION-NEW",
+        service_window="帮扶续办窗口W3",
+        effective_slot=1,
+        note="旧柜迁走，新站接手后续办理",
+    )
+
+    persons = [
+        ("P-A", "安同格", "MIG-A"),
+        ("P-B", "白安全", "MIG-B"),
+        ("P-R", "任兑完", "MIG-R"),
+        ("P-E", "鄂引导", "MIG-E"),
+        ("P-X", "席未领", "MIG-X"),
+    ]
+    for person_id, name, ticket in persons:
+        service.register_person(
+            person_id, name, id_reference=f"ID-{person_id}", anchor_ticket_no=ticket
+        )
+
+    # Follow-up services. A/B/E still have open work; R is fully redeemed.
+    service.register_person_service(
+        "SVC-A", "P-A", "帮扶续办甲", progress_step="claimed",
+        condition_text="新站续办条件", condition_met=False,
+    )
+    service.register_person_service(
+        "SVC-B", "P-B", "帮扶续办乙", progress_step="claimed",
+        condition_text="新站续办条件", condition_met=False,
+    )
+    service.register_person_service(
+        "SVC-R", "P-R", "帮扶续办丙", state="completed",
+        progress_step="fully_redeemed", condition_met=True,
+    )
+    service.register_person_service(
+        "SVC-E", "P-E", "帮扶续办丁", condition_met=True,
+    )
+
+    # A receipt-book line is not an issuance fact for P-X.
+    service.add_historical_note(
+        "ticket", "MIG-X", kind="counter_book_line", actually_claimed=False,
+        content={"line": "旧柜收货簿一行，未实际发券"},
+    )
+
+    # ---------------- slot 1 ----------------
+    service.set_slot(1)
+    # A formally applies, authorizes same-slot receipt of a named letter valid
+    # through slot 2, and takes the urgent migration order.
+    service.record_contact_consent(
+        "P-A", "offline_letter", destination="旧柜当面领取", allowed=True
+    )
+    case_a = service.apply_migration_case(
+        "P-A", "MIG-OLD-TO-NEW", "offline_letter", urgency="urgent"
+    )
+    letter_a = service.issue_offline_letter(
+        case_a["case_id"], valid_until=SLOT_VALID_UNTIL
+    )
+    service.schedule_intake_slot(
+        "case", case_a["case_id"], 1, priority=10, title="A 的迁移急单"
+    )
+    service.record_arrangement_accepted(case_a["case_id"])
+
+    # An unrelated routine service also needs its one in-person sign-off in
+    # slot 1; the already-accepted urgent migration order wins, so it moves to
+    # the slot-3 backup sign-off.
+    routine = service.schedule_intake_slot(
+        "routine", "ROUTINE-1", 1, priority=100, title="无关例行服务"
+    )
+    service.record_in_person_ack(
+        "routine", "ROUTINE-1", "routine_backup_signoff"
+    )
+
+    # B has no contact authorization yet in slot 1.
+    case_b_seed = service.apply_migration_case(
+        "P-B", "MIG-OLD-TO-NEW", "jit", urgency="normal"
+    )
+
+    # ---------------- slot 2 ----------------
+    service.set_slot(2)
+    # A arrives at the new station with the offline letter; old-cabinet
+    # connectivity is irrelevant on this route.
+    service.set_old_cabinet_reachable(False)
+    letter_check_a = service.verify_letter(
+        letter_a["tracking_code"]
+    )
+    queue_a = service.take_queue_ticket(case_a["case_id"])
+    service.check_original_service(case_a["case_id"])
+    # A's service condition is not yet in place: appointment must be retained.
+    retained = None
+    try:
+        service.hand_back_appointment(case_a["case_id"])
+    except CouponError as exc:
+        retained = {"error": exc.code, "details": exc.details}
+
+    # B completes contact details via a chosen secure channel while the old
+    # cabinet is briefly offline.
+    service.record_contact_consent(
+        "P-B", "secure_channel", destination="b@secure.example", allowed=True
+    )
+    case_b = service.apply_migration_case(
+        "P-B", "MIG-OLD-TO-NEW", "jit", urgency="normal"
+    )
+    b_blocked = None
+    try:
+        service.generate_jit_notification(case_b["case_id"])
+    except CouponError as exc:
+        b_blocked = {"error": exc.code, "details": exc.details}
+
+    # ---------------- slot 3 ----------------
+    service.set_slot(3)
+    service.set_old_cabinet_reachable(True)
+    case_b = service.apply_migration_case(
+        "P-B", "MIG-OLD-TO-NEW", "jit", urgency="normal"
+    )
+    notif_b = service.generate_jit_notification(case_b["case_id"])
+    service.record_arrangement_accepted(case_b["case_id"])
+    queue_b = service.take_queue_ticket(case_b["case_id"])
+    service.check_original_service(case_b["case_id"])
+
+    # A's chosen service now meets its condition and must be handled.
+    service.mark_service_condition_met("SVC-A", met=True, progress_step="condition_met")
+    appointment_a = service.hand_back_appointment(case_a["case_id"])
+    completed_a = service.complete_continuation(case_a["case_id"])
+
+    # B completes in slot 3 as well.
+    service.mark_service_condition_met("SVC-B", met=True, progress_step="condition_met")
+    appointment_b = service.hand_back_appointment(case_b["case_id"])
+    completed_b = service.complete_continuation(case_b["case_id"])
+
+    # A fresh migration order is actually notified and guided (E). The JIT
+    # route uses the latest contact authorization at send time.
+    service.record_contact_consent(
+        "P-E", "secure_channel", destination="e@secure.example", allowed=True
+    )
+    guided = service.accept_and_guide(
+        "P-E", "MIG-OLD-TO-NEW", "jit", valid_until=SLOT_VALID_UNTIL
+    )
+
+    report = {
+        "migration": migration,
+        "print_manifest_once": printed["print_manifest_once"],
+        "slot1": {
+            "case_a": case_a,
+            "letter_a_once": letter_a["named_letter_once"],
+            "letter_a_tracking_code": letter_a["tracking_code"],
+            "notification_a": letter_a["notification"],
+            "routine_schedule": routine,
+            "case_b_seed_status": case_b_seed["status"],
+        },
+        "slot2": {
+            "old_cabinet_reachable": False,
+            "letter_check_a": letter_check_a,
+            "queue_a": queue_a,
+            "appointment_retained": retained,
+            "case_b": case_b,
+            "b_notification_blocked": b_blocked,
+        },
+        "slot3": {
+            "old_cabinet_reachable": True,
+            "notification_b": notif_b,
+            "queue_b": queue_b,
+            "appointment_a": appointment_a,
+            "completed_a": completed_a,
+            "appointment_b": appointment_b,
+            "completed_b": completed_b,
+            "guided_e": guided,
+        },
+        "public_state": service.migration_public_state(),
+        "service_desk": service.service_desk_view(),
+    }
+    return report
+
+
+def migration_stop_probes(service: CouponService) -> dict[str, Any]:
+    """Run the two negative probes and report exactly where each one stops.
+
+    Each probe runs on an isolated rebuilt narrative so the two changes cannot
+    mask each other: probe 1 swaps the upstream record for a historical note
+    saying the coupon was never actually issued; probe 2 changes only the
+    service-desk contact consent after a lawful letter was issued.
+    """
+    first = CouponService(":memory:")
+    report = migration_demo(first)
+    case_a_id = report["slot1"]["case_a"]["case_id"]
+
+    # ---- probe 1: upstream record replaced by a not-actually-claimed note ----
+    first.set_slot(4)
+    first.add_historical_note(
+        "person", "P-A", kind="upstream_replacement_note", actually_claimed=False,
+        supersedes=True, content={"replaces": "upstream_claim_record"},
+    )
+    evaluation_a = first.evaluate_migration(
+        "P-A", "MIG-OLD-TO-NEW", "offline_letter"
+    )
+    case_a_recheck = first.apply_migration_case(
+        "P-A", "MIG-OLD-TO-NEW", "offline_letter", urgency="urgent"
+    )
+
+    # The fully-redeemed person R never re-enters the intake scope.
+    evaluation_r = first.evaluate_migration(
+        "P-R", "MIG-OLD-TO-NEW", "offline_letter"
+    )
+    # The receipt-book-only person X stops at the very first fact gate.
+    evaluation_x = first.evaluate_migration(
+        "P-X", "MIG-OLD-TO-NEW", "jit"
+    )
+
+    # ---- probe 2 (isolated): change only the contact consent ----------------
+    second = CouponService(":memory:")
+    report2 = migration_demo(second)
+    case_a2_id = report2["slot1"]["case_a"]["case_id"]
+    letter_code = report2["slot1"]["letter_a_tracking_code"]
+    # Stay within the letter's written validity window and keep A's factual
+    # eligibility intact, so the *only* changed variable is contact consent.
+    second.set_slot(2)
+    second.conn.execute(
+        "UPDATE person_services SET state='open', condition_met=0 WHERE service_id='SVC-A'"
+    )
+    second.conn.execute(
+        "UPDATE migration_cases SET status='eligible', block_step='', block_code='' WHERE case_id=?",
+        (case_a2_id,),
+    )
+    second.record_contact_consent(
+        "P-A", "offline_letter", destination="已撤回", allowed=False
+    )
+    readiness_after_withdrawal = second.notification_readiness(case_a2_id)
+    # The already-issued, lawfully approved letter is still usable offline.
+    letter_after_withdrawal = second.verify_letter(letter_code)
+    # A formal stop notice is the only thing that retires the letter early.
+    stopped_letter = second.stop_letter(
+        letter_after_withdrawal["letter_id"], reference="正式停信函 STOP-001"
+    )
+    letter_after_stop = second.verify_letter(letter_code)
+    # No pre-existing letter commitment exists on a JIT case. Restore B to an
+    # open, eligible state so the route guard (not the eligibility gate) fires.
+    second.conn.execute(
+        "UPDATE person_services SET state='open', condition_met=0 WHERE service_id='SVC-B'"
+    )
+    case_b2_id = second.conn.execute(
+        "SELECT case_id FROM migration_cases WHERE person_id='P-B'"
+    ).fetchone()["case_id"]
+    second.conn.execute(
+        "UPDATE migration_cases SET status='eligible', block_step='', block_code='' WHERE case_id=?",
+        (case_b2_id,),
+    )
+    jit_block = None
+    try:
+        second.issue_offline_letter(
+            case_b2_id, valid_until="2026-12-31T00:00:00+00:00"
+        )
+    except CouponError as exc:
+        jit_block = exc.code
+
+    first.close()
+    second.close()
+    report["probes"] = {
+        "claim_fact_replaced": {
+            "eligible": evaluation_a["eligible"],
+            "block_step": evaluation_a["block_step"],
+            "block_code": evaluation_a["block_code"],
+            "case_status": case_a_recheck["status"],
+        },
+        "fully_redeemed_person": {
+            "eligible": evaluation_r["eligible"],
+            "block_step": evaluation_r["block_step"],
+            "block_code": evaluation_r["block_code"],
+        },
+        "receipt_book_line_only": {
+            "eligible": evaluation_x["eligible"],
+            "block_step": evaluation_x["block_step"],
+            "block_code": evaluation_x["block_code"],
+        },
+        "consent_withdrawn_only": {
+            "new_notifications_ready": readiness_after_withdrawal["ready"],
+            "readiness_block_step": readiness_after_withdrawal["block_step"],
+            "readiness_block_code": readiness_after_withdrawal["block_code"],
+            "letter_still_valid": letter_after_withdrawal["valid"],
+            "letter_status": letter_after_withdrawal["status"],
+            "jit_letter_promise_error": jit_block,
+        },
+        "after_formal_stop_notice": {
+            "letter_valid": letter_after_stop["valid"],
+            "letter_status": letter_after_stop["status"],
+            "reasons": letter_after_stop["reasons"],
+            "stop_notice_id": stopped_letter["stop_notice_id"],
+        },
+    }
+    return report

@@ -236,8 +236,58 @@ function renderMaterials(state) {
     `</details>`;
 }
 
+function renderMigration(state) {
+  const m = state.migration;
+  if (!m) return;
+  const notice = m.public_notice;
+  $("#migrationPublic").innerHTML = `
+    <div class="correction">
+      <b>${esc(notice.title)}</b>
+      <p class="small">${esc(notice.body)}</p>
+      <p class="small">当前格 ${m.current_slot} · 旧柜可达 ${m.old_cabinet_reachable ? "是" : "否"}</p>
+    </div>
+    <h3 class="small">迁移单（人物以不透明引用显示）</h3>
+    <table><thead><tr><th>单号</th><th>人物引用</th><th>路线</th><th>状态</th><th>停止步骤</th><th>格</th></tr></thead>
+    <tbody>${m.cases.map((c) => `<tr>
+      <td class="small">${esc(c.case_id)}</td><td>${esc(c.person_ref)}</td>
+      <td>${esc(c.route)}</td><td>${statusBadge(c.status)}</td>
+      <td class="small">${esc(c.block_step || "-")} ${esc(c.block_code || "")}</td>
+      <td>${c.slot}</td></tr>`).join("")}</tbody></table>
+    <h3 class="small">通知与离线信件（仅追踪码/状态）</h3>
+    <p class="small">通知：${m.notifications.map((n) => `${esc(n.tracking_code)}(${esc(n.status)})`).join("、") || "无"}</p>
+    <p class="small">信件：${m.letters.map((l) => `${esc(l.tracking_code)}(${esc(l.status)} 至 ${esc(l.valid_until)})`).join("、") || "无"}</p>
+    <p class="small">签到计数：${esc(JSON.stringify(m.signin_counts))} · 签到号：${esc(JSON.stringify(m.queue_counts))}</p>
+    <h3 class="small">受理排期</h3>
+    <table><thead><tr><th>事项</th><th>申请格</th><th>安排格</th><th>状态</th><th>改期原因</th></tr></thead>
+    <tbody>${m.schedule.map((x) => `<tr>
+      <td>${esc(x.title || x.ref_id)}</td><td>${x.requested_slot}</td><td>${x.scheduled_slot}</td>
+      <td>${statusBadge(x.status)}</td><td class="small">${esc(x.rescheduled_reason || "-")}</td></tr>`).join("")}</tbody></table>`;
+}
+
+async function renderServiceDesk() {
+  const el = $("#serviceDesk");
+  if (el.classList.contains("hidden")) return;
+  const resp = await fetch("/api/migration/service-desk");
+  const data = await resp.json();
+  const desk = data.service_desk;
+  el.innerHTML = `
+    <h3 class="small">服务台授权视图（含身份，不进入公开状态）</h3>
+    <table><thead><tr><th>人</th><th>锚定票</th><th>最新同意</th><th>服务</th></tr></thead>
+    <tbody>${desk.persons.map((p) => `<tr>
+      <td>${esc(p.holder_name)}</td><td>${esc(p.anchor_ticket_no)}</td>
+      <td class="small">${p.latest_consent ? esc(p.latest_consent.channel + "/" + (p.latest_consent.allowed ? "允许" : "撤回")) : "无"}</td>
+      <td class="small">${p.services.map((s) => `${esc(s.service_name)}:${esc(s.state)}`).join("、")}</td>
+    </tr>`).join("")}</tbody></table>
+    <h3 class="small">投递回执台账</h3>
+    <table><thead><tr><th>持券人</th><th>追踪码</th><th>渠道</th><th>结果</th><th>格</th></tr></thead>
+    <tbody>${desk.ledger.map((r) => `<tr>
+      <td>${esc(r.holder_name)}</td><td class="small">${esc(r.tracking_code)}</td>
+      <td>${esc(r.channel)}</td><td>${statusBadge(r.result)}</td><td>${r.slot}</td></tr>`).join("")}</tbody></table>`;
+}
+
 function render(state) {
   renderDecision(state.decision);
+  renderMigration(state);
   renderStacks(state);
   renderReceipts(state);
   renderRedemptions(state);
@@ -356,6 +406,40 @@ $("#seedDemo").addEventListener("click", async () => {
   } catch (err) { showError(err); }
 });
 
+$("#seedMigration").addEventListener("click", async () => {
+  try {
+    const result = await api("/api/demo/migration", { reset: true });
+    showApiResult({ slot1: result.slot1, slot3: result.slot3 });
+    await refresh();
+  } catch (err) { showError(err); }
+});
+
+$$("[data-action]").forEach((btn) => btn.addEventListener("click", async () => {
+  try {
+    if (btn.dataset.action === "migrationProbes") {
+      const result = await api("/api/demo/migration", { reset: true, with_probes: true });
+      showApiResult(result.probes);
+      await refresh();
+    } else if (btn.dataset.action === "toggleDesk") {
+      const el = $("#serviceDesk");
+      el.classList.toggle("hidden");
+      await renderServiceDesk();
+    } else {
+      await quickAction(btn.dataset.action);
+    }
+  } catch (err) { showError(err); }
+}));
+
+$("#slipForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const code = new FormData(e.currentTarget).get("tracking_code");
+  try {
+    const resp = await fetch(`/api/migration/slip?tracking_code=${encodeURIComponent(code)}`);
+    const data = await resp.json();
+    $("#slipResult").innerHTML = `<pre class="json">${esc(JSON.stringify(data.slip, null, 2))}</pre>`;
+  } catch (err) { showError(err); }
+});
+
 $("#refresh").addEventListener("click", refresh);
 $("#hideManifest").addEventListener("click", () => $("#manifestPanel").classList.add("hidden"));
 
@@ -373,6 +457,20 @@ async function quickAction(action) {
     await refresh();
   } catch (err) { showError(err); }
 }
-$$("[data-action]").forEach((btn) => btn.addEventListener("click", () => quickAction(btn.dataset.action)));
+$$("[data-action]").forEach((btn) => btn.addEventListener("click", async () => {
+  try {
+    if (btn.dataset.action === "migrationProbes") {
+      const result = await api("/api/demo/migration", { reset: true, with_probes: true });
+      showApiResult(result.probes);
+      await refresh();
+    } else if (btn.dataset.action === "toggleDesk") {
+      const el = $("#serviceDesk");
+      el.classList.toggle("hidden");
+      await renderServiceDesk();
+    } else {
+      await quickAction(btn.dataset.action);
+    }
+  } catch (err) { showError(err); }
+}));
 
 refresh().catch(showError);
